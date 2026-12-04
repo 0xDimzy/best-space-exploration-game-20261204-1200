@@ -8,7 +8,8 @@
 // so a local run builds the dossier twice (into two scratch directories) and
 // refuses to hand in a dossier whose bytes differ between the runs.
 
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildDossier, DossierError, type DossierCaps } from './vendor/makefun-game.ts';
@@ -47,24 +48,57 @@ function buildInto(dir: string): void {
 try {
   buildInto(out);
 } catch (err) {
-  if (err instanceof DossierError) process.exit(1);
-  throw err;
+  if (!(err instanceof DossierError)) {
+    console.error(`main.ts: build failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  process.exit(1);
+}
+
+// Remove a scratch tree whose copies kept the repo's read-only modes (444/555):
+// plain rmSync cannot unlink inside read-only dirs, so make the tree writable
+// first. Best effort — a leftover scratch dir in tmp is harmless.
+function removeTree(dir: string): void {
+  try {
+    const stack: string[] = [dir];
+    while (stack.length > 0) {
+      const p = stack.pop();
+      if (p === undefined) break;
+      const st = statSync(p);
+      if (st.isDirectory()) {
+        chmodSync(p, 0o755);
+        for (const entry of readdirSync(p)) stack.push(join(p, entry));
+      } else {
+        chmodSync(p, 0o644);
+      }
+    }
+  } catch {
+    // Fall through: rmSync below may still succeed.
+  }
+  rmSync(dir, { recursive: true, force: true });
 }
 
 // Second run, into scratch space: the dossier must be byte-identical, the way
-// the grader's two runs must agree.
-const scratch = join(out, '..', '.ember-reach-dossier-check');
+// the grader's two runs must agree. The scratch dir lives in os.tmpdir(): the
+// grader runs with a read-only root, so a scratch dir beside /output (/.ember-...)
+// fails with EACCES, and a scratch dir inside /output is not an option either —
+// output names must start with a letter, digit or underscore.
+let failed = false;
+let scratch: string | undefined;
 try {
+  scratch = mkdtempSync(join(tmpdir(), 'ember-reach-'));
   buildInto(scratch);
   const first = readFileSync(join(out, 'dossier.json'));
   const second = readFileSync(join(scratch, 'dossier.json'));
   if (!first.equals(second)) {
     console.error('main.ts: dossier.json differs between the two runs — the hand-in is not deterministic.');
-    process.exitCode = 1;
+    failed = true;
   }
 } catch (err) {
-  if (err instanceof DossierError) process.exit(1);
-  throw err;
+  if (!(err instanceof DossierError)) {
+    console.error(`main.ts: determinism check failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  failed = true;
 } finally {
-  rmSync(scratch, { recursive: true, force: true });
+  if (scratch !== undefined) removeTree(scratch);
 }
+if (failed) process.exit(1);
